@@ -51,3 +51,25 @@ After leaving a comment starting with `REQ:`, you can use `M-x sidekick-notify`
 to nudge the background Claude session to read it. Sidekick exposes the same
 MCP server, plus a few Emacs-native tools (`xref`-based definition/reference
 lookup and buffer diagnostics).
+
+#### Optional dependencies
+
+`sidekick.el` needs no other package, but some tools use what your Emacs
+already has when it is there:
+
+- `rename_symbol` and `code_actions` (rename, quick fixes, organize imports,
+  extract/inline refactorings) go through the language server, so they need
+  [eglot](https://github.com/joaotavora/eglot) (built in since Emacs 29) or
+  [lsp-mode](https://github.com/emacs-lsp/lsp-mode) managing the buffer, and
+  the language server itself (e.g. `clangd`, `gopls`). Without them, both
+  tools report that no LSP client manages the buffer, and Claude edits by
+  hand instead.
+- `find_definition` and `find_references` use the buffer's `xref` backend:
+  eglot or lsp-mode when active, otherwise whatever backend the major mode
+  provides, such as etags.
+- Buffer diagnostics come from Flymake or
+  [Flycheck](https://www.flycheck.org), whichever is active.
+
+Edits made by these tools are left unsaved. With eglot, your
+`eglot-confirm-server-edits` setting decides whether you review a rename or a
+code action before it is applied.
