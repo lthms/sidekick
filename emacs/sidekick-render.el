@@ -259,6 +259,26 @@ reports zero tokens and zero cost, so the usual footer would only say
                  "\n")
          'sidekick-footer-face))))))
 
+;;; Links ----------------------------------------------------------------------
+
+(defun sidekick--visit-buffer (name)
+  "Show the buffer called NAME in another window, if it still exists."
+  (if-let* ((buf (get-buffer name)))
+      (pop-to-buffer buf)
+    (message "sidekick: %s no longer exists" name)))
+
+(defun sidekick-render-buffer-link (label name)
+  "Append a hint line: LABEL, then a link that shows the buffer NAME.
+For work a tool starts in another buffer, such as a compilation, so the
+reader can jump from the conversation to where it runs."
+  (unless (save-excursion (goto-char (point-max)) (bolp))
+    (sidekick--conv-insert "\n"))
+  (sidekick--conv-insert (concat "  " label " ") 'sidekick-footer-face)
+  (sidekick--conv-insert
+   (buttonize name #'sidekick--visit-buffer name
+              (format "mouse-1, RET: show %s" name)))
+  (sidekick--conv-insert "\n"))
+
 ;;; Folds ----------------------------------------------------------------------
 
 (defun sidekick--fold-begin (label)
