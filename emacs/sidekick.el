@@ -75,8 +75,10 @@
 runs Mistral Vibe through its ACP server (see `sidekick-vibe-command'),
 rendered like a native claude session; `sidekick-use-terminal',
 `sidekick-permission-mode' and `sidekick-extra-args' do not apply to it.
-Takes effect at the next `sidekick-setup', `sidekick-reset' or
-`sidekick-resume'."
+Takes effect at the next `sidekick-setup', or `sidekick-reset' or
+`sidekick-resume' of a project with no running session: those keep the
+agent of the session they replace.  \\[universal-argument] \\[sidekick-setup]
+picks the agent of one session without changing this."
   :type '(choice (const :tag "Claude Code" claude)
                  (const :tag "Mistral Vibe" vibe))
   :group 'sidekick)
@@ -219,7 +221,7 @@ for a vibe session (see `sidekick-agent'), it only asks to pick one."
       buffer)))
 
 ;;;###autoload
-(defun sidekick-setup ()
+(defun sidekick-setup (&optional agent)
   "Start a project-scoped claude session for the current project.
 
 Registers with the sidekick server and spawns claude in a background
@@ -227,10 +229,20 @@ Registers with the sidekick server and spawns claude in a background
 Run it once per project: a single Emacs — notably a daemon shared by
 several emacsclients — hosts one session per project. Re-running it for a
 project that already has a live session is a no-op; use `sidekick-reset'
-to restart that session."
-  (interactive)
+to restart that session.
+
+The session runs `sidekick-agent'.  With a prefix argument, ask which
+agent to run instead, for this session only: AGENT is then `claude' or
+`vibe'."
+  (interactive
+   (list (when current-prefix-arg
+           (intern (completing-read
+                    (format-prompt "Agent" sidekick-agent)
+                    '("claude" "vibe") nil t nil nil
+                    (symbol-name sidekick-agent))))))
   (let* ((root (sidekick--project-root))
-         (session (gethash root sidekick--sessions)))
+         (session (gethash root sidekick--sessions))
+         (sidekick-agent (or agent sidekick-agent)))
     (if (and session (buffer-live-p (plist-get session :buffer)))
         (message "sidekick: session already running for %s (M-x sidekick-reset to restart)"
                  (sidekick--project-name root))
@@ -244,10 +256,12 @@ to restart that session."
 Kills the project's `*claude:NAME*' buffer and its claude process, then
 spawns a fresh claude under the same server key, so the conversation
 starts over while the buffer name and MCP endpoint stay stable. With no
-session for the current project yet, behaves like `sidekick-setup'."
+session for the current project yet, behaves like `sidekick-setup'.
+The new session runs the same agent as the one it replaces."
   (interactive)
   (let* ((root (sidekick--project-root))
-         (session (gethash root sidekick--sessions)))
+         (session (gethash root sidekick--sessions))
+         (sidekick-agent (or (plist-get session :agent) sidekick-agent)))
     (when session
       (sidekick--kill-session session))
     (sidekick--start root session)
@@ -394,9 +408,12 @@ their time and summary) for selection, then spawns claude with
 claude code's /resume.
 
 With `sidekick-agent' set to `vibe', vibe lists the past sessions
-itself, so the choice is asked once it has started."
+itself, so the choice is asked once it has started.  A running session
+keeps its agent: resuming lists the past sessions of that agent."
   (interactive)
   (let* ((root (sidekick--project-root))
+         (sidekick-agent (or (plist-get (gethash root sidekick--sessions) :agent)
+                             sidekick-agent))
          (sessions (and (not (eq sidekick-agent 'vibe))
                         (sidekick--project-sessions root))))
     (cond

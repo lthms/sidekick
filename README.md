@@ -61,6 +61,10 @@ Vibe](https://github.com/mistralai/mistral-vibe) instead of Claude Code:
 (setq sidekick-agent 'vibe)
 ```
 
+Or pick the agent of one session with `C-u M-x sidekick-setup` (`C-u s` in
+`sidekick-command-map`), which asks for `claude` or `vibe`. `sidekick-reset`
+and `sidekick-resume` keep the agent of the session they replace.
+
 Sidekick then drives `vibe-acp`, Vibe's Agent Client Protocol server, and
 hands it the sidekick MCP server for the session, so neither the
 `emacs@sidekick` plugin nor any change to `~/.vibe` is needed. `sidekick-notify`
