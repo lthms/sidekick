@@ -16,9 +16,11 @@
 ;;
 ;; The sidekick MCP server is handed to vibe in `session/new', so nothing is
 ;; written to ~/.vibe.  There is no monitor loop either: `sidekick-notify'
-;; becomes a prompt sent straight to vibe, and how to behave is said once, in
-;; the first prompt of the session (ACP has no system prompt).  Prompts sent
-;; while a turn runs wait in a queue, since ACP runs one turn at a time.
+;; becomes a prompt sent straight to vibe.  How to behave is said once, in the
+;; first prompt of the session (ACP has no system prompt), with the rules of
+;; the plugin's /emacs:monitor command, so both agents follow the same ones.
+;; Prompts sent while a turn runs wait in a queue, since ACP runs one turn at a
+;; time.
 ;;
 ;; Vibe's updates render into the same `sidekick-conversation-mode' buffer as
 ;; a native claude session, with the helpers of `sidekick-render'.
@@ -49,35 +51,31 @@ session, `deny' rejects them."
                  (const :tag "Deny" deny))
   :group 'sidekick)
 
-(defconst sidekick-vibe--instructions
-  "You are driven from Emacs by sidekick. When told a buffer needs your
-attention, find the comment starting with `REQ:` in that buffer and follow
-its instruction. Iterate over every `REQ:` comment this way.
+(defconst sidekick-vibe--monitor-file
+  (expand-file-name "../plugins/emacs/commands/monitor.md"
+                    (file-name-directory (or load-file-name buffer-file-name)))
+  "The /emacs:monitor command of the emacs@sidekick plugin.
+Its rules are what vibe is told to follow, so both agents share them.")
 
-Golden rules:
+(defconst sidekick-vibe--preamble
+  "You are driven from Emacs by sidekick. Each time the user pings you, you
+are told which buffer needs your attention. Search for the comment starting
+with `REQ:` in that buffer, and follow its instruction."
+  "What replaces the monitor setup of /emacs:monitor for vibe.
+Vibe needs no monitor: each ping arrives as a prompt.")
 
-- Once you have read it, replace the `REQ:` comment with a `RESP:` comment
-  acknowledging you started processing the request. Do it as soon as
-  possible.
-- Respect the scope of the request. DO NOT overdo.
-- ALWAYS prefer the sidekick MCP tools (read_buffer, write_buffer, grep,
-  glob, list_buffers, open_buffer, save_buffer, ...) over your own file and
-  search tools: buffers may hold unsaved changes, so the file on disk is not
-  the truth. Open new buffers if you need to.
-- Buffers are identified by their Emacs buffer name (e.g. `main.go`),
-  exactly as reported by `list_buffers`.
-- Save your changes with save_buffer when they must reach disk (e.g. before
-  building).
-- Build and test with `run_command`, so the user sees the output in Emacs.
-- Rename with `rename_symbol` and use `code_actions` for fixes and
-  refactorings rather than hand-editing every site.
-
-Assume the user does not read your chat. To communicate, insert comments
-prefixed by `RESP:`. Prefer the active buffer. Remember you can change the
-active buffer with the jump tool (the user can press M-, to come back), so
-plan ahead."
-  "What the /emacs:monitor command is to claude, minus the monitor.
-Sent once, ahead of the first prompt of a new vibe session.")
+(defun sidekick-vibe--instructions ()
+  "The rules of /emacs:monitor, for vibe.
+That is `sidekick-vibe--monitor-file' from its \"Golden rules:\" on,
+behind `sidekick-vibe--preamble': what comes before sets up the monitor
+loop claude needs and vibe does not."
+  (with-temp-buffer
+    (insert-file-contents sidekick-vibe--monitor-file)
+    (goto-char (point-min))
+    (unless (search-forward "Golden rules:" nil t)
+      (error "sidekick: no \"Golden rules:\" in %s" sidekick-vibe--monitor-file))
+    (concat sidekick-vibe--preamble "\n\n"
+            (string-trim (buffer-substring (match-beginning 0) (point-max))))))
 
 (declare-function sidekick--project-name "sidekick" (root))
 (defvar sidekick-server-url)
@@ -155,7 +153,8 @@ A trailing partial line waits on PROC for the rest of it."
 ID keys the session's MCP endpoint on the sidekick server.  With RESUME
 non-nil, ask which of ROOT's past vibe sessions to load once vibe lists
 them, instead of starting a new one.  The buffer is not displayed."
-  (let* ((name (sidekick--project-name root))
+  (let* ((rules (sidekick-vibe--instructions))
+         (name (sidekick--project-name root))
          (default-directory root)
          (buffer (get-buffer-create (format "*vibe:%s*" name))))
     (with-current-buffer buffer
@@ -174,6 +173,9 @@ them, instead of starting a new one.  The buffer is not displayed."
                  :stderr (get-buffer-create (format " *vibe-stderr:%s*" name))
                  :filter #'sidekick-vibe--filter
                  :sentinel #'sidekick-vibe--sentinel)))
+      ;; Read now, so a missing or reshaped monitor.md fails the setup
+      ;; instead of the first ping.
+      (process-put proc 'sidekick-vibe-rules rules)
       (process-put proc 'sidekick-vibe-pending (make-hash-table))
       (process-put proc 'sidekick-vibe-tools (make-hash-table :test 'equal))
       (sidekick-vibe--request
@@ -298,7 +300,8 @@ REGION, when non-empty, is the code the user selected, with its location."
         (process-put proc 'sidekick-vibe-busy t)
         (unless (process-get proc 'sidekick-vibe-instructed)
           (process-put proc 'sidekick-vibe-instructed t)
-          (setq text (concat sidekick-vibe--instructions "\n\n---\n\n" text)))
+          (setq text (concat (process-get proc 'sidekick-vibe-rules)
+                             "\n\n---\n\n" text)))
         (with-current-buffer (process-buffer proc)
           (sidekick-vibe--close-block)
           (sidekick-render-user-prompt label)
