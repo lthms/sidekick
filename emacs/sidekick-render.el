@@ -151,6 +151,7 @@ reader who scrolled up is left in place."
 
 (defun sidekick-render-event (ev)
   "Render one parsed top-level stream-json event EV (an alist)."
+  (sidekick--note-session-id ev)
   (let-alist ev
     (pcase .type
       ("stream_event" (sidekick--render-stream-event .event))
@@ -365,6 +366,19 @@ reimplementing a markdown parser on a streaming buffer.")
         (unless (equal status (plist-get session :status))
           (plist-put session :status status)
           (force-mode-line-update t))))))
+
+(defun sidekick--note-session-id (ev)
+  "Record the claude session id carried by stream-json event EV.
+Every event names the conversation it belongs to; it is stored on this
+buffer's session plist as `:claude-session-id', which
+`sidekick-continue-in-cli' hands to `claude --resume'.  Read from the
+events rather than assumed: a `--resume' under `-p' may run under a new
+id."
+  (when-let ((sid (alist-get 'session_id ev))
+             (root sidekick--conv-root)
+             (session (sidekick--session-by-root root)))
+    (unless (equal sid (plist-get session :claude-session-id))
+      (plist-put session :claude-session-id sid))))
 
 (defun sidekick--humanize (n)
   "Format token count N as a short string (e.g. 1234 -> \"1.2k\")."

@@ -364,6 +364,91 @@ claude code's /resume."
         (message "sidekick: resumed claude session %s for %s"
                  session-id (sidekick--project-name root))))))
 
+;;; Continuing in the claude CLI ----------------------------------------------
+
+(defcustom sidekick-cli-terminal 'default
+  "How `sidekick-continue-in-cli' shows the interactive claude CLI.
+`default' (the default) opens the user's default terminal, as found by
+`sidekick--default-terminal', and falls back to an Emacs `term' buffer
+when none is found.  nil always uses the Emacs `term' buffer, shown in
+another window.  Otherwise, a list of strings: the command that opens an
+external terminal window, with the claude command line appended after
+it, e.g. (\"alacritty\" \"-e\") or (\"foot\")."
+  :type '(choice (const :tag "User's default terminal" default)
+                 (const :tag "Emacs term buffer" nil)
+                 (repeat :tag "External terminal command" string))
+  :group 'sidekick)
+
+(defun sidekick--default-terminal ()
+  "The command opening the user's default terminal, or nil if none is found.
+Tries, in order: `xdg-terminal-exec' (the freedesktop default-terminal
+launcher), the `TERMINAL' environment variable with `-e', and Debian's
+`x-terminal-emulator' with `-e'."
+  (let ((env (getenv "TERMINAL")))
+    (cond
+     ((executable-find "xdg-terminal-exec") (list "xdg-terminal-exec"))
+     ((and env (not (string-empty-p env))
+           (executable-find (car (split-string-and-unquote env))))
+      (append (split-string-and-unquote env) (list "-e")))
+     ((executable-find "x-terminal-emulator")
+      (list "x-terminal-emulator" "-e")))))
+
+(defun sidekick--current-claude-session-id (root session)
+  "The claude session id behind SESSION, the live session of ROOT.
+A native session records it from its stream-json events.  A terminal
+session cannot report it, so the newest transcript of ROOT stands in."
+  (or (plist-get session :claude-session-id)
+      (cdar (sidekick--project-sessions root))))
+
+(defun sidekick--session-process-live-p (session)
+  "Non-nil when SESSION's claude process is still running."
+  (let ((buffer (plist-get session :buffer)))
+    (and (buffer-live-p buffer)
+         (process-live-p (get-buffer-process buffer)))))
+
+;;;###autoload
+(defun sidekick-continue-in-cli ()
+  "Continue the current project's claude session in the interactive CLI.
+Starts `claude --resume ID' for the session sidekick is running, in a new
+window -- the user's default terminal unless `sidekick-cli-terminal' says
+otherwise -- wired to the same sidekick MCP
+endpoint so the editor tools keep working.
+
+While sidekick's own claude is still running, the CLI gets
+`--fork-session': it carries the whole conversation over under a new
+session id, so the two processes do not write into one transcript."
+  (interactive)
+  (let* ((root (sidekick--project-root))
+         (session (gethash root sidekick--sessions))
+         (session-id (sidekick--current-claude-session-id root session)))
+    (unless session-id
+      (user-error "sidekick: no claude session to continue for %s"
+                  (sidekick--project-name root)))
+    (let* ((default-directory root)
+           (args (append
+                  (list "--resume" session-id)
+                  (when (sidekick--session-process-live-p session)
+                    (list "--fork-session"))
+                  (when-let ((id (plist-get session :id)))
+                    (list "--mcp-config" (sidekick--mcp-config id)))))
+           (terminal (if (eq sidekick-cli-terminal 'default)
+                         (sidekick--default-terminal)
+                       sidekick-cli-terminal)))
+      (if terminal
+          (let ((command (append terminal (cons "claude" args))))
+            (make-process :name (format "claude-cli:%s"
+                                        (sidekick--project-name root))
+                          :command command
+                          :buffer nil
+                          :noquery t))
+        (pop-to-buffer
+         (apply #'make-term
+                (format "claude-cli:%s" (sidekick--project-name root))
+                "claude" nil args)
+         '(display-buffer-pop-up-window))
+        (term-char-mode))
+      (message "sidekick: continuing claude session %s in the CLI" session-id))))
+
 (defun sidekick--session-by-root (root)
   "The session plist registered for project ROOT, or nil.
 Used by `sidekick-render' to push a native session's status back onto its
@@ -1429,7 +1514,8 @@ then `C-c s p' runs `sidekick-prompt', `C-c s n' `sidekick-notify', etc."
   "s" #'sidekick-setup
   "r" #'sidekick-reset
   "i" #'sidekick-interrupt
-  "R" #'sidekick-resume)
+  "R" #'sidekick-resume
+  "c" #'sidekick-continue-in-cli)
 
 ;; Make the prefix reachable as a command so `C-c s' echoes its bindings.
 ;;;###autoload (autoload 'sidekick-command-prefix "sidekick" nil t 'keymap)
