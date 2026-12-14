@@ -52,6 +52,32 @@ to nudge the background Claude session to read it. Sidekick exposes the same
 MCP server, plus a few Emacs-native tools (`xref`-based definition/reference
 lookup and buffer diagnostics).
 
+#### Mistral Vibe
+
+Set `sidekick-agent` to `vibe` to run [Mistral
+Vibe](https://github.com/mistralai/mistral-vibe) instead of Claude Code:
+
+```elisp
+(setq sidekick-agent 'vibe)
+```
+
+Or pick the agent of one session with `C-u M-x sidekick-setup` (`C-u s` in
+`sidekick-command-map`), which asks for `claude` or `vibe`. `sidekick-reset`
+and `sidekick-resume` keep the agent of the session they replace.
+
+Sidekick then drives `vibe-acp`, Vibe's Agent Client Protocol server, and
+hands it the sidekick MCP server for the session, so neither the
+`emacs@sidekick` plugin nor any change to `~/.vibe` is needed. `sidekick-notify`
+and `sidekick-prompt` become Vibe turns (queued while one runs),
+`sidekick-interrupt` cancels the running turn, and `sidekick-resume` picks
+among the project's past Vibe sessions. The conversation renders in a
+`*vibe:NAME*` buffer.
+
+Vibe's calls to the sidekick tools are always allowed. For its own tools
+(shell, file writes, ...) that its approval policy does not already allow,
+`sidekick-vibe-permission` decides: `ask` (the default) asks in the
+minibuffer, `allow` allows and `deny` rejects them.
+
 #### Optional dependencies
 
 `sidekick.el` needs no other package, but some tools use what your Emacs

@@ -30,6 +30,7 @@
 (add-to-list 'load-path
              (file-name-directory (or load-file-name buffer-file-name)))
 (require 'sidekick-render)
+(require 'sidekick-vibe)
 
 ;; Diagnostics come from whichever checker the user runs; declare the accessors
 ;; so byte-compilation stays quiet without loading flymake or the third-party
@@ -67,6 +68,20 @@
 
 (defvar sidekick-server-url "http://127.0.0.1:8000"
   "Base URL of the sidekick server.")
+
+(defcustom sidekick-agent 'claude
+  "The coding agent a new session runs.
+`claude' runs Claude Code, as set up by `sidekick-use-terminal'.  `vibe'
+runs Mistral Vibe through its ACP server (see `sidekick-vibe-command'),
+rendered like a native claude session; `sidekick-use-terminal',
+`sidekick-permission-mode' and `sidekick-extra-args' do not apply to it.
+Takes effect at the next `sidekick-setup', or `sidekick-reset' or
+`sidekick-resume' of a project with no running session: those keep the
+agent of the session they replace.  \\[universal-argument] \\[sidekick-setup]
+picks the agent of one session without changing this."
+  :type '(choice (const :tag "Claude Code" claude)
+                 (const :tag "Mistral Vibe" vibe))
+  :group 'sidekick)
 
 (defcustom sidekick-use-terminal nil
   "Where to render the spawned claude session.
@@ -179,7 +194,8 @@ for daemon users."
 Reuses SESSION's identity — its `:id' and its id-holder process — when
 restarting, or mints a fresh one (via `sidekick--spawn-id-holder') when
 SESSION is nil.  Records the session in `sidekick--sessions' and returns
-its buffer.  RESUME-ID, when non-nil, resumes that past claude session."
+its buffer.  RESUME-ID, when non-nil, resumes that past claude session;
+for a vibe session (see `sidekick-agent'), it only asks to pick one."
   (sidekick--ensure-server)
   (setq sidekick-root root)
   (let* ((holder (let ((p (plist-get session :id-proc)))
@@ -191,17 +207,21 @@ its buffer.  RESUME-ID, when non-nil, resumes that past claude session."
        (socket . ,(expand-file-name server-name server-socket-dir))
        (app . "emacs")
        (root . ,root)))
-    (let ((buffer (sidekick--spawn-claude root id resume-id)))
+    (let* ((vibe (eq sidekick-agent 'vibe))
+           (buffer (if vibe
+                       (sidekick-vibe-spawn root id resume-id)
+                     (sidekick--spawn-claude root id resume-id))))
       (puthash root
                (list :id id :id-proc holder :root root :buffer buffer
-                     :terminal sidekick-use-terminal)
+                     :agent sidekick-agent
+                     :terminal (and (not vibe) sidekick-use-terminal))
                sidekick--sessions)
       (sidekick-mode-line-mode 1)
       (sidekick-report-mode 1)
       buffer)))
 
 ;;;###autoload
-(defun sidekick-setup ()
+(defun sidekick-setup (&optional agent)
   "Start a project-scoped claude session for the current project.
 
 Registers with the sidekick server and spawns claude in a background
@@ -209,15 +229,26 @@ Registers with the sidekick server and spawns claude in a background
 Run it once per project: a single Emacs — notably a daemon shared by
 several emacsclients — hosts one session per project. Re-running it for a
 project that already has a live session is a no-op; use `sidekick-reset'
-to restart that session."
-  (interactive)
+to restart that session.
+
+The session runs `sidekick-agent'.  With a prefix argument, ask which
+agent to run instead, for this session only: AGENT is then `claude' or
+`vibe'."
+  (interactive
+   (list (when current-prefix-arg
+           (intern (completing-read
+                    (format-prompt "Agent" sidekick-agent)
+                    '("claude" "vibe") nil t nil nil
+                    (symbol-name sidekick-agent))))))
   (let* ((root (sidekick--project-root))
-         (session (gethash root sidekick--sessions)))
+         (session (gethash root sidekick--sessions))
+         (sidekick-agent (or agent sidekick-agent)))
     (if (and session (buffer-live-p (plist-get session :buffer)))
         (message "sidekick: session already running for %s (M-x sidekick-reset to restart)"
                  (sidekick--project-name root))
       (sidekick--start root session)
-      (message "sidekick: started claude for %s" (sidekick--project-name root)))))
+      (message "sidekick: started %s for %s" sidekick-agent
+               (sidekick--project-name root)))))
 
 ;;;###autoload
 (defun sidekick-reset ()
@@ -225,14 +256,17 @@ to restart that session."
 Kills the project's `*claude:NAME*' buffer and its claude process, then
 spawns a fresh claude under the same server key, so the conversation
 starts over while the buffer name and MCP endpoint stay stable. With no
-session for the current project yet, behaves like `sidekick-setup'."
+session for the current project yet, behaves like `sidekick-setup'.
+The new session runs the same agent as the one it replaces."
   (interactive)
   (let* ((root (sidekick--project-root))
-         (session (gethash root sidekick--sessions)))
+         (session (gethash root sidekick--sessions))
+         (sidekick-agent (or (plist-get session :agent) sidekick-agent)))
     (when session
       (sidekick--kill-session session))
     (sidekick--start root session)
-    (message "sidekick: restarted claude for %s" (sidekick--project-name root))))
+    (message "sidekick: restarted %s for %s" sidekick-agent
+             (sidekick--project-name root))))
 
 ;;;###autoload
 (defalias 'sidekick-clear 'sidekick-reset
@@ -371,13 +405,26 @@ conversation worth resuming."
 Lists this project's past claude sessions (newest first, labelled with
 their time and summary) for selection, then spawns claude with
 `--resume', replacing any live session under the same key.  Mirrors
-claude code's /resume."
+claude code's /resume.
+
+With `sidekick-agent' set to `vibe', vibe lists the past sessions
+itself, so the choice is asked once it has started.  A running session
+keeps its agent: resuming lists the past sessions of that agent."
   (interactive)
   (let* ((root (sidekick--project-root))
-         (sessions (sidekick--project-sessions root)))
-    (if (not sessions)
-        (message "sidekick: no previous claude sessions for %s"
-                 (sidekick--project-name root))
+         (sidekick-agent (or (plist-get (gethash root sidekick--sessions) :agent)
+                             sidekick-agent))
+         (sessions (and (not (eq sidekick-agent 'vibe))
+                        (sidekick--project-sessions root))))
+    (cond
+     ((eq sidekick-agent 'vibe)
+      (let ((existing (gethash root sidekick--sessions)))
+        (when existing (sidekick--kill-session existing))
+        (sidekick--start root existing t)))
+     ((not sessions)
+      (message "sidekick: no previous claude sessions for %s"
+               (sidekick--project-name root)))
+     (t
       (let* ((choice (completing-read "Resume claude session: "
                                       (mapcar #'car sessions) nil t))
              (session-id (cdr (assoc choice sessions)))
@@ -385,7 +432,7 @@ claude code's /resume."
         (when existing (sidekick--kill-session existing))
         (sidekick--start root existing session-id)
         (message "sidekick: resumed claude session %s for %s"
-                 session-id (sidekick--project-name root))))))
+                 session-id (sidekick--project-name root)))))))
 
 (defun sidekick--session-by-root (root)
   "The session plist registered for project ROOT, or nil.
@@ -580,16 +627,23 @@ location, mirroring `sidekick-prompt'."
   (interactive (list (sidekick--region-context)))
   (let* ((root (sidekick--project-root))
          (session (gethash root sidekick--sessions)))
-    (if (not session)
-        (message "sidekick: no session for %s (M-x sidekick-setup)"
-                 (sidekick--project-name root))
+    (cond
+     ((not session)
+      (message "sidekick: no session for %s (M-x sidekick-setup)"
+               (sidekick--project-name root)))
+     ;; Vibe has no monitor listening on the server: prompt it directly.
+     ((eq (plist-get session :agent) 'vibe)
+      (sidekick-vibe-notify session (buffer-name) (or (buffer-file-name) "")
+                            (or context ""))
+      (message "Notification sent to vibe"))
+     (t
       (sidekick--rpc-request
        "notify"
        `((buf . ,(buffer-name))
          (file . ,(or (buffer-file-name) ""))
          (region . ,(or context ""))
          (pid . ,(plist-get session :id))))
-      (message "Notification sent to Claude"))))
+      (message "Notification sent to Claude")))))
 
 ;;; Server-issued RPCs ---------------------------------------------------------
 
@@ -1334,9 +1388,14 @@ selecting code before invoking sends that snippet and its location along."
          (session (gethash root sidekick--sessions))
          (buffer (and session (plist-get session :buffer)))
          (text (concat text (or context ""))))
-    (if (not (buffer-live-p buffer))
-        (message "sidekick: no session for %s (M-x sidekick-setup)"
-                 (sidekick--project-name root))
+    (cond
+     ((not (buffer-live-p buffer))
+      (message "sidekick: no session for %s (M-x sidekick-setup)"
+               (sidekick--project-name root)))
+     ((eq (plist-get session :agent) 'vibe)
+      (sidekick-vibe-prompt session text)
+      (message "sidekick: sent prompt to %s" (sidekick--project-name root)))
+     (t
       (let ((proc (get-buffer-process buffer)))
         (unless (process-live-p proc)
           (error "sidekick: %s has no live claude process" (buffer-name buffer)))
@@ -1355,7 +1414,7 @@ selecting code before invoking sends that snippet and its location along."
           ;; hand it to claude as one stream-json user turn on stdin.
           (with-current-buffer buffer (sidekick-render-user-prompt text))
           (sidekick--send-user-message proc text))
-        (message "sidekick: sent prompt to %s" (sidekick--project-name root))))))
+        (message "sidekick: sent prompt to %s" (sidekick--project-name root)))))))
 
 ;;;###autoload
 (defun sidekick-show-buffer ()
@@ -1429,9 +1488,10 @@ short says so in the session buffer."
     (if (not (process-live-p proc))
         (message "sidekick: no session for %s (M-x sidekick-setup)"
                  (sidekick--project-name root))
-      (if (plist-get session :terminal)
-          (term-send-string proc "\e")
-        (sidekick--send-control-request proc "interrupt"))
+      (cond
+       ((eq (plist-get session :agent) 'vibe) (sidekick-vibe-interrupt session))
+       ((plist-get session :terminal) (term-send-string proc "\e"))
+       (t (sidekick--send-control-request proc "interrupt")))
       (message "sidekick: interrupt sent to %s" (sidekick--project-name root)))))
 
 ;;; Keybindings ----------------------------------------------------------------
