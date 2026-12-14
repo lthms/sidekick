@@ -91,7 +91,9 @@ loop claude needs and vibe does not."
 (defun sidekick-vibe--request (proc method params &optional on-result)
   "Send the JSON-RPC request METHOD with PARAMS to PROC.
 ON-RESULT, when non-nil, is called with the result once vibe answers.
-An error answer is reported in the conversation buffer instead."
+ON-RESULT is called either way: a failed request must not stall the
+turn queue, so it is called with nil when the answer is an error,
+which is also reported in the conversation buffer."
   (let ((id (1+ (or (process-get proc 'sidekick-vibe-id) 0))))
     (process-put proc 'sidekick-vibe-id id)
     (puthash id (cons method on-result) (process-get proc 'sidekick-vibe-pending))
@@ -123,11 +125,13 @@ A trailing partial line waits on PROC for the rest of it."
       (let* ((table (process-get proc 'sidekick-vibe-pending))
              (entry (gethash .id table)))
         (remhash .id table)
-        (if .error
-            (sidekick-vibe--notice
-             (format "%s failed: %s" (or (car entry) "request")
-                     (or (alist-get 'message .error) .error)))
-          (when (cdr entry) (funcall (cdr entry) .result)))))
+        (when .error
+          (sidekick-vibe--notice
+           (format "%s failed: %s" (or (car entry) "request")
+                   (or (alist-get 'message .error) .error))))
+        ;; Always answer, with nil on error: a failed `session/prompt'
+        ;; must still end the turn, or the queue would stall.
+        (when (cdr entry) (funcall (cdr entry) (unless .error .result)))))
      ;; A request from vibe, which waits for our answer.
      (.id
       (if (equal .method "session/request_permission")
@@ -153,6 +157,9 @@ A trailing partial line waits on PROC for the rest of it."
 ID keys the session's MCP endpoint on the sidekick server.  With RESUME
 non-nil, ask which of ROOT's past vibe sessions to load once vibe lists
 them, instead of starting a new one.  The buffer is not displayed."
+  (unless (executable-find (car sidekick-vibe-command))
+    (error "sidekick: %s not found in PATH; install Mistral Vibe or set `sidekick-vibe-command'"
+           (car sidekick-vibe-command)))
   (let* ((rules (sidekick-vibe--instructions))
          (name (sidekick--project-name root))
          (default-directory root)
@@ -185,10 +192,11 @@ them, instead of starting a new one.  The buffer is not displayed."
                                        (writeTextFile . :false)))
                                 (terminal . :false)))
          (clientInfo . ((name . "sidekick") (version . "0.1.0"))))
-       (lambda (_result)
-         (if resume
-             (sidekick-vibe--pick-session proc root id)
-           (sidekick-vibe--new-session proc root id)))))
+       (lambda (result)
+         (when result
+           (if resume
+               (sidekick-vibe--pick-session proc root id)
+             (sidekick-vibe--new-session proc root id))))))
     buffer))
 
 (defun sidekick-vibe--new-session (proc root id)
@@ -197,8 +205,9 @@ them, instead of starting a new one.  The buffer is not displayed."
    proc "session/new"
    `((cwd . ,root) (mcpServers . ,(sidekick-vibe--mcp-servers id)))
    (lambda (result)
-     (process-put proc 'sidekick-vibe-session (alist-get 'sessionId result))
-     (sidekick-vibe--next proc))))
+     (when result
+       (process-put proc 'sidekick-vibe-session (alist-get 'sessionId result))
+       (sidekick-vibe--next proc)))))
 
 (defun sidekick-vibe--pick-session (proc root id)
   "Ask which past vibe session of ROOT to load on PROC, then load it.
@@ -206,60 +215,70 @@ Starts a new session when ROOT has none, or none is picked."
   (sidekick-vibe--request
    proc "session/list" `((cwd . ,root))
    (lambda (result)
-     (let ((sessions (alist-get 'sessions result)))
-       ;; Out of the process filter, so the minibuffer is safe to use.
-       (run-at-time
-        0 nil
-        (lambda ()
-          (let* ((choices
-                  (mapcar (lambda (s)
-                            (let-alist s
-                              (cons (format "%s  %s"
-                                            (or (ignore-errors
-                                                  (format-time-string
-                                                   "%Y-%m-%d %H:%M"
-                                                   (parse-iso8601-time-string .updatedAt)))
-                                                "")
-                                            (truncate-string-to-width
-                                             (replace-regexp-in-string
-                                              "[ \t\n]+" " " (or .title "(untitled)"))
-                                             70))
-                                    .sessionId)))
-                          sessions))
-                 (choice (and choices
-                              (ignore-error quit
-                                (completing-read "Resume vibe session: "
-                                                 (mapcar #'car choices) nil t))))
-                 (session-id (cdr (assoc choice choices))))
-            (if (not session-id)
-                (progn
-                  (message "sidekick: no vibe session picked, starting a new one")
-                  (sidekick-vibe--new-session proc root id))
-              ;; Loaded history has the instructions already.
-              (process-put proc 'sidekick-vibe-instructed t)
-              ;; History replays as updates before the answer comes back.
-              (process-put proc 'sidekick-vibe-busy t)
-              (sidekick-vibe--request
-               proc "session/load"
-               `((sessionId . ,session-id) (cwd . ,root)
-                 (mcpServers . ,(sidekick-vibe--mcp-servers id)))
-               (lambda (_result)
-                 (process-put proc 'sidekick-vibe-session session-id)
-                 (process-put proc 'sidekick-vibe-busy nil)
-                 (with-current-buffer (process-buffer proc)
-                   (sidekick-vibe--close-block)
-                   (sidekick--set-status nil nil))
-                 (sidekick-vibe--next proc)))))))))))
+     (when result
+       (let ((sessions (alist-get 'sessions result)))
+	 ;; Out of the process filter, so the minibuffer is safe to use.
+	 (run-at-time
+          0 nil
+          (lambda ()
+            (let* ((choices
+                    (mapcar (lambda (s)
+                              (let-alist s
+				(cons (format "%s  %s"
+                                              (or (ignore-errors
+                                                    (format-time-string
+                                                     "%Y-%m-%d %H:%M"
+                                                     (parse-iso8601-time-string .updatedAt)))
+                                                  "")
+                                              (truncate-string-to-width
+                                               (replace-regexp-in-string
+						"[ \t\n]+" " " (or .title "(untitled)"))
+                                               70))
+                                      .sessionId)))
+                            sessions))
+                   (choice (and choices
+				(ignore-error quit
+                                  (completing-read "Resume vibe session: "
+                                                   (mapcar #'car choices) nil t))))
+                   (session-id (cdr (assoc choice choices))))
+              (if (not session-id)
+                  (progn
+                    (message "sidekick: no vibe session picked, starting a new one")
+                    (sidekick-vibe--new-session proc root id))
+		;; Loaded history has the instructions already.
+		(process-put proc 'sidekick-vibe-instructed t)
+		;; History replays as updates before the answer comes back.
+		(process-put proc 'sidekick-vibe-busy t)
+		(sidekick-vibe--request
+		 proc "session/load"
+		 `((sessionId . ,session-id) (cwd . ,root)
+                   (mcpServers . ,(sidekick-vibe--mcp-servers id)))
+		 (lambda (result)
+                   (when result
+                     (process-put proc 'sidekick-vibe-session session-id))
+                   (process-put proc 'sidekick-vibe-busy nil)
+                   (with-current-buffer (process-buffer proc)
+                     (sidekick-vibe--close-block)
+                     (sidekick--set-status nil nil))
+                   (sidekick-vibe--next proc))))))))))))
 
 (defun sidekick-vibe--sentinel (proc event)
-  "Note in PROC's buffer when vibe exits, and mark the session idle."
+  "Note in PROC's buffer when vibe exits, and mark the session idle.
+Queued prompts are dropped: no process is left to run them."
   (unless (process-live-p proc)
-    (let ((buffer (process-buffer proc)))
+    (let ((buffer (process-buffer proc))
+          (queued (length (process-get proc 'sidekick-vibe-queue))))
+      (process-put proc 'sidekick-vibe-queue nil)
+      (process-put proc 'sidekick-vibe-busy nil)
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
           (sidekick-vibe--close-block)
           (sidekick--set-status nil nil)
-          (sidekick-vibe--notice (format "vibe exited (%s)" (string-trim event))))))))
+          (sidekick-vibe--notice (format "vibe exited (%s)" (string-trim event)))
+          (when (> queued 0)
+            (sidekick-vibe--notice
+             (format "dropped %d queued prompt%s"
+                     queued (if (= queued 1) "" "s")))))))))
 
 ;;; Prompting ------------------------------------------------------------------
 
@@ -431,6 +450,21 @@ See `sidekick-vibe-permission'."
        (unless (bobp) (sidekick--conv-insert "\n"))
        (sidekick--conv-insert "› " 'sidekick-prompt-face)))))
 
+(defun sidekick-vibe--content-text (content)
+  "The text in CONTENT, an ACP content block or a list of blocks."
+  (cond
+   ((null content) nil)
+   ((stringp content) content)
+   ((alist-get 'text content))
+   ((listp content)
+    (string-join
+     (seq-filter #'stringp
+                 (mapcar (lambda (block)
+                           (or (alist-get 'text block)
+                               (alist-get 'text (alist-get 'content block))))
+                         content))
+     "\n"))))
+
 (defun sidekick-vibe--update (proc update)
   "Render UPDATE, the payload of a `session/update' from PROC."
   (let-alist update
@@ -462,11 +496,18 @@ See `sidekick-vibe-permission'."
                                 'sidekick-tool-face)))
       ("tool_call_update"
        (when (equal .status "failed")
-         (let ((known (gethash .toolCallId (process-get proc 'sidekick-vibe-tools))))
+         (let* ((known (gethash .toolCallId (process-get proc 'sidekick-vibe-tools)))
+                (detail (sidekick-vibe--content-text .content))
+                (line (when (and detail (not (string-empty-p detail)))
+                        (truncate-string-to-width
+                         (replace-regexp-in-string "[ \t\n]+" " " (string-trim detail))
+                         100))))
            (sidekick-vibe--close-block)
            (unless (bolp) (sidekick--conv-insert "\n"))
            (sidekick--conv-insert
-            (format "  ✗ %s failed\n" (or .title (cdr known) (car known) "tool"))
+            (format "  ✗ %s failed%s\n"
+                    (or .title (cdr known) (car known) "tool")
+                    (if line (concat ": " line) ""))
             'sidekick-notice-face))))
       ("plan"
        (sidekick-vibe--close-block)
