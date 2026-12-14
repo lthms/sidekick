@@ -380,9 +380,10 @@ plist without depending on the internals of `sidekick--sessions'."
 
 (defun sidekick--claude-prompt (id)
   "The startup prompt for claude: the /emacs:monitor command for session ID.
-Claude expands the two arguments into the command's `$1' (the sidekick
-server URL) and `$2' (the session id).  This mirrors what the nvim plugin
-sends (see `lua/sidekick/init.lua'), and makes the prompt live in exactly
+Claude expands the two arguments into the command's `$0' (the sidekick
+server URL) and `$1' (the session id): positional arguments are 0-based.
+This mirrors what the nvim plugin sends (see `lua/sidekick/init.lua'),
+and makes the prompt live in exactly
 one place: the emacs@sidekick plugin, which is therefore required."
   (format "/emacs:monitor %s %d" sidekick-server-url id))
 
