@@ -1,12 +1,16 @@
-INPUT: `$1` (the sidekick server URL) `$2` (the session pid)
+INPUT: `$0` (the sidekick server URL) `$1` (the session pid)
 
-Create the following Monitor:
+Create the following Monitor, copying the command verbatim:
 
 ```
-while true; do curl -sN $1/listen/$2 || true; sleep 1; done
+while true; do curl -sN $0/listen/$1 || true; sleep 1; done
 ```
 
 /!\ You need to create a Monitor, NOT a Shell
+
+Set `timeout_ms` to the maximum (1800000). A Monitor expires after at most
+30 minutes: whenever you are told it expired, re-arm it immediately with the
+exact same command, or the user's pings are silently lost.
 
 This will give you one event per line, everytime i ping you from emacs.
 
