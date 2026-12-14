@@ -232,37 +232,61 @@ with `-' under `~/.claude/projects'."
     "[/.]" "-" (directory-file-name (expand-file-name root)))
    (expand-file-name "projects" "~/.claude")))
 
-(defun sidekick--session-summary (file)
+(defun sidekick--session-summary (file &optional dispatcher)
   "A short one-line label for the claude transcript FILE.
-Prefers a `summary' event, else the first user message, truncated."
-  (with-temp-buffer
-    (insert-file-contents file nil 0 65536)
-    (goto-char (point-min))
-    (let (summary first-user)
-      (while (and (not summary) (not (eobp)))
-        (let ((obj (ignore-errors
-                     (json-parse-string
-                      (buffer-substring-no-properties
-                       (line-beginning-position) (line-end-position))
-                      :object-type 'alist :array-type 'list :null-object nil))))
-          (when obj
+Prefers the title claude generates for the conversation, which it
+appends near the end of the transcript, else the first prompt the user
+typed, skipping the messages claude injected.  A DISPATCHER session is
+named after the buffers it served Emacs requests for instead: claude
+titles every one of them after the same monitor bootstrap."
+  (let ((size (file-attribute-size (file-attributes file)))
+        title first-user)
+    (with-temp-buffer
+      (insert-file-contents file nil (max 0 (- size 262144)) size)
+      (if dispatcher
+          (let (bufs)
+            (while (re-search-forward "\\\\\"buf\\\\\":\\\\\"\\([^\\\"]+\\)" nil t)
+              (unless (member (match-string 1) bufs)
+                (push (match-string 1) bufs)))
+            (setq title (if bufs (string-join bufs ", ") "(no requests)")))
+        (goto-char (point-max))
+        (when (search-backward "\"type\":\"ai-title\"" nil t)
+          (setq title (alist-get 'aiTitle
+                                 (ignore-errors
+                                   (json-parse-string
+                                    (buffer-substring-no-properties
+                                     (line-beginning-position) (line-end-position))
+                                    :object-type 'alist)))))))
+    (unless title
+      (with-temp-buffer
+        (insert-file-contents file nil 0 65536)
+        (goto-char (point-min))
+        (while (and (not first-user) (not (eobp)))
+          (let ((obj (ignore-errors
+                       (json-parse-string
+                        (buffer-substring-no-properties
+                         (line-beginning-position) (line-end-position))
+                        :object-type 'alist :array-type 'list :null-object nil))))
             (let-alist obj
-              (cond
-               ((and (equal .type "summary") (stringp .summary))
-                (setq summary .summary))
-               ((and (not first-user) (equal .type "user"))
-                (setq first-user
-                      (let ((c .message.content))
-                        (cond
-                         ((stringp c) c)
-                         ((listp c)
-                          (let ((tb (seq-find
-                                     (lambda (b) (equal (alist-get 'type b) "text"))
-                                     c)))
-                            (and tb (alist-get 'text tb))))))))))))
-        (forward-line 1))
-      (let ((label (string-trim (or summary first-user "(no summary)"))))
-        (truncate-string-to-width (replace-regexp-in-string "\n" " " label) 70)))))
+              (when (and (equal .type "user") (not .isMeta))
+                (let* ((c .message.content)
+                       (text (cond
+                              ((stringp c) c)
+                              ((listp c)
+                               (alist-get 'text (seq-find
+                                                 (lambda (b) (equal (alist-get 'type b) "text"))
+                                                 c)))))
+                       (text (and (stringp text)
+                                  (string-trim
+                                   (replace-regexp-in-string
+                                    "<pasted_content[^>]*>" "[paste] " text)))))
+                  ;; Other tags open text claude injected: slash commands,
+                  ;; local command output, task notifications.
+                  (unless (or (null text) (string-prefix-p "<" text))
+                    (setq first-user text))))))
+          (forward-line 1))))
+    (let ((label (string-trim (or title first-user "(no summary)"))))
+      (truncate-string-to-width (replace-regexp-in-string "[ \t\n]+" " " label) 70))))
 
 (defconst sidekick--entrypoint-terminal "cli"
   "Transcript `entrypoint' of a session the user typed into directly.
@@ -301,15 +325,14 @@ Dispatcher sessions get tagged: sidekick spawns one on every
 `sidekick--start', and they all carry the same bootstrap prompt as their
 summary, so the tag is the only thing telling them apart from a
 conversation worth resuming."
-  (format "%s  %s%s"
-          (format-time-string
-           "%Y-%m-%d %H:%M"
-           (file-attribute-modification-time (file-attributes file)))
-          (if (equal (sidekick--session-entrypoint file)
-                     sidekick--entrypoint-dispatcher)
-              "[dispatcher] "
-            "")
-          (sidekick--session-summary file)))
+  (let ((dispatcher (equal (sidekick--session-entrypoint file)
+                            sidekick--entrypoint-dispatcher)))
+    (format "%s  %s%s"
+            (format-time-string
+             "%Y-%m-%d %H:%M"
+             (file-attribute-modification-time (file-attributes file)))
+            (if dispatcher "[dispatcher] " "")
+            (sidekick--session-summary file dispatcher))))
 
 (defun sidekick--project-sessions (root)
   "List of (LABEL . SESSION-ID) for ROOT's past claude sessions, newest first."
